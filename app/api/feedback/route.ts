@@ -3,9 +3,28 @@ import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
-import { db } from "@/app/lib/database";
+import {
+  db,
+  initializeDatabase,
+} from "@/app/lib/database";
+
 import { verifyAdminSession } from "@/app/lib/admin-auth";
 
+// Ensure database initialization runs once per server instance.
+let initializationPromise: Promise<void> | null = null;
+
+async function ensureDatabase(): Promise<void> {
+  if (!initializationPromise) {
+    initializationPromise = initializeDatabase().catch((error) => {
+      initializationPromise = null;
+      throw error;
+    });
+  }
+
+  await initializationPromise;
+}
+
+// Feedback validation schema.
 const FeedbackSchema = z.object({
   fullName: z.string().trim().min(2).max(100),
   email: z.string().trim().email().max(254),
@@ -18,11 +37,13 @@ const FeedbackSchema = z.object({
   wouldRecommend: z.boolean(),
 });
 
+// Feedback status validation schema.
 const StatusSchema = z.object({
   id: z.string().trim().min(1).max(100),
   status: z.enum(["pending", "reviewed", "resolved"]),
 });
 
+// Feedback deletion validation schema.
 const DeleteSchema = z.object({
   id: z.string().trim().min(1).max(100),
 });
@@ -82,58 +103,60 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    await ensureDatabase();
+
     const data = validation.data;
     const id = randomUUID();
 
-    const result = db
-      .prepare(`
+    const result = await db.query<{ createdAt: Date }>(
+      `
         INSERT INTO feedback (
           id,
-          fullName,
+          "fullName",
           email,
           phone,
-          orderNumber,
-          productQualityRating,
-          priceRating,
-          customerServiceRating,
+          "orderNumber",
+          "productQualityRating",
+          "priceRating",
+          "customerServiceRating",
           comments,
-          wouldRecommend,
+          "wouldRecommend",
           status
         )
         VALUES (
-          @id,
-          @fullName,
-          @email,
-          @phone,
-          @orderNumber,
-          @productQualityRating,
-          @priceRating,
-          @customerServiceRating,
-          @comments,
-          @wouldRecommend,
+          $1,
+          $2,
+          $3,
+          $4,
+          $5,
+          $6,
+          $7,
+          $8,
+          $9,
+          $10,
           'pending'
         )
-      `)
-      .run({
+        RETURNING "createdAt"
+      `,
+      [
         id,
-        fullName: data.fullName,
-        email: data.email,
-        phone: data.phone,
-        orderNumber: data.orderNumber || null,
-        productQualityRating: data.productQualityRating,
-        priceRating: data.priceRating,
-        customerServiceRating: data.customerServiceRating,
-        comments: data.comments || null,
-        wouldRecommend: data.wouldRecommend ? 1 : 0,
-      });
+        data.fullName,
+        data.email,
+        data.phone,
+        data.orderNumber || null,
+        data.productQualityRating,
+        data.priceRating,
+        data.customerServiceRating,
+        data.comments || null,
+        data.wouldRecommend,
+      ]
+    );
 
-    if (result.changes !== 1) {
+    const savedFeedback = result.rows[0];
+
+    if (!savedFeedback) {
       throw new Error("Feedback could not be saved.");
     }
-
-    const savedFeedback = db
-      .prepare("SELECT createdAt FROM feedback WHERE id = ?")
-      .get(id) as { createdAt: string } | undefined;
 
     return NextResponse.json(
       {
@@ -142,7 +165,7 @@ export async function POST(request: NextRequest) {
           "Thank you! Your feedback has been submitted successfully.",
         data: {
           id,
-          submittedAt: savedFeedback?.createdAt,
+          submittedAt: savedFeedback.createdAt,
         },
       },
       { status: 201 }
@@ -161,62 +184,76 @@ export async function POST(request: NextRequest) {
   }
 }
 
-// Retrieve feedback.
+// Retrieve feedback and dashboard statistics.
 export async function GET(request: NextRequest) {
   if (!verifyAdminSession(request)) {
     return unauthorized();
   }
 
   try {
-    const feedback = db
-      .prepare(`
-        SELECT
-          id AS _id,
-          fullName,
-          email,
-          phone,
-          orderNumber,
-          productQualityRating,
-          priceRating,
-          customerServiceRating,
-          comments,
-          wouldRecommend,
-          status,
-          createdAt
-        FROM feedback
-        ORDER BY createdAt DESC
-        LIMIT 200
-      `)
-      .all()
-      .map((item) => {
-        const record = item as Record<string, unknown>;
+    await ensureDatabase();
 
-        return {
-          ...record,
-          wouldRecommend: Boolean(record.wouldRecommend),
-        };
-      });
+    const [feedbackResult, statisticsResult] = await Promise.all([
+      db.query(
+        `
+          SELECT
+            id AS "_id",
+            "fullName",
+            email,
+            phone,
+            "orderNumber",
+            "productQualityRating",
+            "priceRating",
+            "customerServiceRating",
+            comments,
+            "wouldRecommend",
+            status,
+            "createdAt"
+          FROM feedback
+          ORDER BY "createdAt" DESC
+          LIMIT 200
+        `
+      ),
 
-    const statistics = db
-      .prepare(`
-        SELECT
-          COUNT(*) AS total,
-          COALESCE(AVG(productQualityRating), 0) AS productQuality,
-          COALESCE(AVG(priceRating), 0) AS price,
-          COALESCE(AVG(customerServiceRating), 0) AS customerService,
-          COALESCE(
-            SUM(CASE WHEN wouldRecommend = 1 THEN 1 ELSE 0 END),
-            0
-          ) AS recommended
-        FROM feedback
-      `)
-      .get() as {
+      db.query<{
         total: number;
         productQuality: number;
         price: number;
         customerService: number;
         recommended: number;
-      };
+      }>(
+        `
+          SELECT
+            COUNT(*)::INTEGER AS total,
+
+            COALESCE(
+              AVG("productQualityRating"), 0
+            )::FLOAT8 AS "productQuality",
+
+            COALESCE(
+              AVG("priceRating"), 0
+            )::FLOAT8 AS price,
+
+            COALESCE(
+              AVG("customerServiceRating"), 0
+            )::FLOAT8 AS "customerService",
+
+            COUNT(*) FILTER (
+              WHERE "wouldRecommend" = TRUE
+            )::INTEGER AS recommended
+
+          FROM feedback
+        `
+      ),
+    ]);
+
+    const feedback = feedbackResult.rows;
+
+    const statistics = statisticsResult.rows[0];
+
+    if (!statistics) {
+      throw new Error("Unable to calculate feedback statistics.");
+    }
 
     return NextResponse.json(
       {
@@ -289,17 +326,21 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
+    await ensureDatabase();
+
     const { id, status } = validation.data;
 
-    const result = db
-      .prepare(`
+    const result = await db.query(
+      `
         UPDATE feedback
-        SET status = ?
-        WHERE id = ?
-      `)
-      .run(status, id);
+        SET status = $1
+        WHERE id = $2
+        RETURNING id
+      `,
+      [status, id]
+    );
 
-    if (result.changes === 0) {
+    if (result.rowCount === 0) {
       return NextResponse.json(
         {
           success: false,
@@ -362,13 +403,20 @@ export async function DELETE(request: NextRequest) {
       );
     }
 
+    await ensureDatabase();
+
     const { id } = validation.data;
 
-    const result = db
-      .prepare("DELETE FROM feedback WHERE id = ?")
-      .run(id);
+    const result = await db.query(
+      `
+        DELETE FROM feedback
+        WHERE id = $1
+        RETURNING id
+      `,
+      [id]
+    );
 
-    if (result.changes === 0) {
+    if (result.rowCount === 0) {
       return NextResponse.json(
         {
           success: false,

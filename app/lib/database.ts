@@ -1,201 +1,153 @@
 
-import Database from "better-sqlite3";
-import path from "node:path";
-import fs from "node:fs";
+import { Pool } from "pg";
 
-const databaseDirectory = path.join(process.cwd(), "database");
+const connectionString = process.env.DATABASE_URL;
 
-// Create the database directory if it does not exist.
-if (!fs.existsSync(databaseDirectory)) {
-  fs.mkdirSync(databaseDirectory, { recursive: true });
+if (!connectionString) {
+  throw new Error("DATABASE_URL environment variable is not configured");
 }
 
-const databasePath = path.join(databaseDirectory, "feedback.sqlite");
-
-const globalForSQLite = globalThis as typeof globalThis & {
-  feedbackDatabase?: InstanceType<typeof Database>;
+const globalForPostgres = globalThis as typeof globalThis & {
+  feedbackDatabase?: Pool;
 };
 
-// Reuse the connection during Next.js development hot reloads.
+// Reuse the connection pool during Next.js development hot reloads.
 const db =
-  globalForSQLite.feedbackDatabase ??
-  new Database(databasePath);
+  globalForPostgres.feedbackDatabase ??
+  new Pool({
+    connectionString,
+    ssl:
+      process.env.NODE_ENV === "production"
+        ? { rejectUnauthorized: false }
+        : false,
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 5000,
+  });
 
 if (process.env.NODE_ENV !== "production") {
-  globalForSQLite.feedbackDatabase = db;
+  globalForPostgres.feedbackDatabase = db;
 }
 
-// SQLite configuration.
-db.pragma("journal_mode = WAL");
-db.pragma("foreign_keys = ON");
-db.pragma("busy_timeout = 5000");
+// Initialize and migrate the feedback database.
+export async function initializeDatabase(): Promise<void> {
+  const client = await db.connect();
 
-// Create the feedback table using the new model.
-db.exec(`
-  CREATE TABLE IF NOT EXISTS feedback (
-    id TEXT PRIMARY KEY,
-    fullName TEXT NOT NULL,
-    email TEXT NOT NULL,
-    phone TEXT NOT NULL,
-    orderNumber TEXT,
+  try {
+    await client.query("BEGIN");
 
-    productQualityRating INTEGER NOT NULL CHECK (
-      productQualityRating BETWEEN 1 AND 5
-    ),
-
-    priceRating INTEGER NOT NULL CHECK (
-      priceRating BETWEEN 0 AND 5
-    ),
-
-    customerServiceRating INTEGER NOT NULL CHECK (
-      customerServiceRating BETWEEN 1 AND 5
-    ),
-
-    comments TEXT,
-
-    wouldRecommend INTEGER NOT NULL CHECK (
-      wouldRecommend IN (0, 1)
-    ),
-
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (
-      status IN ('pending', 'reviewed', 'resolved')
-    ),
-
-    createdAt TEXT NOT NULL DEFAULT (
-      strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    )
-  );
-`);
-
-// Automatically migrate databases created with the previous model.
-const columns = db.pragma("table_info(feedback)") as Array<{
-  name: string;
-}>;
-
-const columnNames = new Set(columns.map((column) => column.name));
-
-const hasDeliveryRating = columnNames.has("deliveryRating");
-const hasPriceRating = columnNames.has("priceRating");
-
-if (hasDeliveryRating || !hasPriceRating) {
-  const migrateFeedback = db.transaction(() => {
-    // Preserve old delivery ratings separately before removing the column.
-    if (hasDeliveryRating) {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS feedback_legacy_delivery_ratings (
-          id TEXT PRIMARY KEY,
-          deliveryRating INTEGER NOT NULL,
-          archivedAt TEXT NOT NULL DEFAULT (
-            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-          )
-        );
-      `);
-
-      db.exec(`
-        INSERT OR IGNORE INTO feedback_legacy_delivery_ratings (
-          id,
-          deliveryRating
-        )
-        SELECT id, deliveryRating
-        FROM feedback;
-      `);
-    }
-
-    // Build the new table without the obsolete deliveryRating column.
-    db.exec(`
-      CREATE TABLE feedback_new (
+    // Create the feedback table for new installations.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS feedback (
         id TEXT PRIMARY KEY,
-        fullName TEXT NOT NULL,
+        "fullName" TEXT NOT NULL,
         email TEXT NOT NULL,
         phone TEXT NOT NULL,
-        orderNumber TEXT,
+        "orderNumber" TEXT,
 
-        productQualityRating INTEGER NOT NULL CHECK (
-          productQualityRating BETWEEN 1 AND 5
+        "productQualityRating" INTEGER NOT NULL CHECK (
+          "productQualityRating" BETWEEN 1 AND 5
         ),
 
-        priceRating INTEGER NOT NULL CHECK (
-          priceRating BETWEEN 0 AND 5
+        "priceRating" INTEGER NOT NULL DEFAULT 0 CHECK (
+          "priceRating" BETWEEN 0 AND 5
         ),
 
-        customerServiceRating INTEGER NOT NULL CHECK (
-          customerServiceRating BETWEEN 1 AND 5
+        "customerServiceRating" INTEGER NOT NULL CHECK (
+          "customerServiceRating" BETWEEN 1 AND 5
         ),
 
         comments TEXT,
 
-        wouldRecommend INTEGER NOT NULL CHECK (
-          wouldRecommend IN (0, 1)
-        ),
+        "wouldRecommend" BOOLEAN NOT NULL,
 
         status TEXT NOT NULL DEFAULT 'pending' CHECK (
           status IN ('pending', 'reviewed', 'resolved')
         ),
 
-        createdAt TEXT NOT NULL DEFAULT (
-          strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        )
+        "createdAt" TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
 
-    // Preserve all existing feedback.
-    // Historical records receive 0 because delivery ratings are not
-    // valid price satisfaction ratings.
-    const priceRatingExpression = hasPriceRating
-      ? "priceRating"
-      : "0";
+    // Inspect existing feedback columns.
+    const columns = await client.query<{ column_name: string }>(
+      `
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'feedback';
+      `
+    );
 
-    db.exec(`
-      INSERT INTO feedback_new (
-        id,
-        fullName,
-        email,
-        phone,
-        orderNumber,
-        productQualityRating,
-        priceRating,
-        customerServiceRating,
-        comments,
-        wouldRecommend,
-        status,
-        createdAt
-      )
-      SELECT
-        id,
-        fullName,
-        email,
-        phone,
-        orderNumber,
-        productQualityRating,
-        ${priceRatingExpression},
-        customerServiceRating,
-        comments,
-        wouldRecommend,
-        status,
-        createdAt
-      FROM feedback;
+    const columnNames = new Set(
+      columns.rows.map((column) => column.column_name)
+    );
+
+    const hasDeliveryRating = columnNames.has("deliveryRating");
+    const hasPriceRating = columnNames.has("priceRating");
+
+    // Preserve historical delivery ratings before removing the old column.
+    if (hasDeliveryRating) {
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS feedback_legacy_delivery_ratings (
+          id TEXT PRIMARY KEY,
+          "deliveryRating" INTEGER NOT NULL,
+          "archivedAt" TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+
+      await client.query(`
+        INSERT INTO feedback_legacy_delivery_ratings (
+          id,
+          "deliveryRating"
+        )
+        SELECT id, "deliveryRating"
+        FROM feedback
+        ON CONFLICT (id) DO NOTHING;
+      `);
+    }
+
+    // Add priceRating if migrating from the previous model.
+    // Historical records receive 0 because delivery ratings
+    // are not valid price satisfaction ratings.
+    if (!hasPriceRating) {
+      await client.query(`
+        ALTER TABLE feedback
+        ADD COLUMN "priceRating" INTEGER NOT NULL DEFAULT 0
+        CHECK ("priceRating" BETWEEN 0 AND 5);
+      `);
+    }
+
+    // Remove the obsolete deliveryRating column after archiving it.
+    if (hasDeliveryRating) {
+      await client.query(`
+        ALTER TABLE feedback
+        DROP COLUMN "deliveryRating";
+      `);
+    }
+
+    // Recreate indexes safely.
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_feedback_createdAt
+      ON feedback ("createdAt" DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_feedback_status
+      ON feedback (status);
+
+      CREATE INDEX IF NOT EXISTS idx_feedback_email
+      ON feedback (email);
     `);
 
-    // Replace the old table with the new structure.
-    db.exec(`
-      DROP TABLE feedback;
-      ALTER TABLE feedback_new RENAME TO feedback;
-    `);
-  });
+    await client.query("COMMIT");
 
-  migrateFeedback();
+    console.log("PostgreSQL feedback database initialized successfully.");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    console.error("PostgreSQL database initialization failed:", error);
+    throw error;
+  } finally {
+    client.release();
+  }
 }
-
-// Recreate indexes after migration.
-db.exec(`
-  CREATE INDEX IF NOT EXISTS idx_feedback_createdAt
-  ON feedback(createdAt DESC);
-
-  CREATE INDEX IF NOT EXISTS idx_feedback_status
-  ON feedback(status);
-
-  CREATE INDEX IF NOT EXISTS idx_feedback_email
-  ON feedback(email);
-`);
 
 export { db };

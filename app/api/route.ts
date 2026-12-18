@@ -1,21 +1,42 @@
 
 import { NextResponse } from "next/server";
-import { db } from "@/app/lib/database";
+
+import {
+  db,
+  initializeDatabase,
+} from "@/app/lib/database";
+
+export const runtime = "nodejs";
 
 export async function GET() {
   try {
-    const result = db
-      .prepare("SELECT 1 AS connected")
-      .get() as { connected: number };
+    // Ensure the database schema is initialized.
+    await initializeDatabase();
 
-    if (result.connected !== 1) {
-      throw new Error("SQLite database health check failed.");
+    // Check PostgreSQL connectivity.
+    const result = await db.query<{
+      connected: number;
+      database: string;
+      version: string;
+    }>(`
+      SELECT
+        1 AS connected,
+        current_database() AS database,
+        version() AS version
+    `);
+
+    const health = result.rows[0];
+
+    if (!health || health.connected !== 1) {
+      throw new Error("PostgreSQL database health check failed.");
     }
 
     return NextResponse.json({
       success: true,
-      message: "MOgrace Feedback SQLite database connected successfully.",
-      database: "SQLite",
+      message: "MOgrace Feedback PostgreSQL database connected successfully.",
+      database: "PostgreSQL",
+      databaseName: health.database,
+      version: health.version,
     });
   } catch (error) {
     console.error("Database health check failed:", error);
@@ -23,7 +44,7 @@ export async function GET() {
     return NextResponse.json(
       {
         success: false,
-        message: "SQLite database connection failed.",
+        message: "PostgreSQL database connection failed.",
       },
       { status: 500 }
     );

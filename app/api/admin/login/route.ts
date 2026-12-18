@@ -8,25 +8,15 @@ import {
   verifyAdminPassword,
 } from "@/app/lib/admin-auth";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
-
+const MAX_REQUEST_SIZE = 4096;
+const MAX_PASSWORD_LENGTH = 200;
 
 export async function POST(request: NextRequest) {
   try {
-    const contentLength = Number(
-      request.headers.get("content-length") ?? 0
-    );
-
-    if (contentLength > 4096) {
-      return NextResponse.json(
-        {
-          success: false,
-          message: "Request is too large.",
-        },
-        { status: 413 }
-      );
-    }
-
+    // Validate request origin.
     const origin = request.headers.get("origin");
 
     if (origin && origin !== request.nextUrl.origin) {
@@ -39,10 +29,42 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Reject oversized requests.
+    const contentLength = Number(
+      request.headers.get("content-length") ?? 0
+    );
+
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > MAX_REQUEST_SIZE
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Request is too large.",
+        },
+        { status: 413 }
+      );
+    }
+
+    // Read request body safely.
+    const rawBody = await request.text();
+
+    if (Buffer.byteLength(rawBody, "utf8") > MAX_REQUEST_SIZE) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Request is too large.",
+        },
+        { status: 413 }
+      );
+    }
+
+    // Parse JSON.
     let body: unknown;
 
     try {
-      body = await request.json();
+      body = JSON.parse(rawBody);
     } catch {
       return NextResponse.json(
         {
@@ -53,13 +75,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Validate password.
     if (
-      !body ||
       typeof body !== "object" ||
+      body === null ||
       !("password" in body) ||
       typeof body.password !== "string" ||
       body.password.length === 0 ||
-      body.password.length > 200
+      body.password.length > MAX_PASSWORD_LENGTH
     ) {
       return NextResponse.json(
         {
@@ -70,6 +93,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Verify administrator password.
     if (!verifyAdminPassword(body.password)) {
       return NextResponse.json(
         {
@@ -80,14 +104,27 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const response = NextResponse.json({
-      success: true,
-      message: "Login successful.",
-    });
+    // Create authenticated session.
+    const sessionToken = createAdminSession();
 
+    const response = NextResponse.json(
+      {
+        success: true,
+        message: "Login successful.",
+      },
+      {
+        status: 200,
+        headers: {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          Pragma: "no-cache",
+        },
+      }
+    );
+
+    // Secure admin session cookie.
     response.cookies.set({
       name: ADMIN_COOKIE_NAME,
-      value: createAdminSession(),
+      value: sessionToken,
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "strict",
@@ -102,9 +139,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        message: "Unable to authenticate. Please check the server configuration.",
+        message:
+          "Unable to authenticate. Please check the server configuration.",
       },
-      { status: 500 }
+      {
+        status: 500,
+        headers: {
+          "Cache-Control": "no-store",
+        },
+      }
     );
   }
 }
