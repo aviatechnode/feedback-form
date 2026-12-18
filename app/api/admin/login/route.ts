@@ -8,9 +8,6 @@ import {
   verifyAdminPassword,
 } from "@/app/lib/admin-auth";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
-
 const MAX_REQUEST_SIZE = 4096;
 const MAX_PASSWORD_LENGTH = 200;
 

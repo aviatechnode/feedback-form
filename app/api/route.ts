@@ -6,8 +6,6 @@ import {
   initializeDatabase,
 } from "@/app/lib/database";
 
-export const runtime = "nodejs";
-
 export async function GET() {
   try {
     // Ensure the database schema is initialized.
